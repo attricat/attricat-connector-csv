@@ -71,7 +71,7 @@ views:
     fields: [sku]
   table:
     type: table
-    extensions: [${EXTENSION}/import-csv, ${EXTENSION}/import-settings-action, ${EXTENSION}/export-csv]
+    extensions: [${EXTENSION}/import-csv, ${EXTENSION}/import-settings-action, ${EXTENSION}/export-csv, ${EXTENSION}/export-csv-row]
 unique_keys:
   - code: sku
     attributes: [sku]
@@ -183,7 +183,7 @@ const page = await (async () => {
 })();
 
 const chooseKey = async () => {
-  await page.goto(`${WEB}/?blueprint=${code}&version=${version}`);
+  await page.goto(`${WEB}/explore?blueprint=${code}&version=${version}`);
   await page.getByRole('button', { name: 'Extension actions', exact: true }).click();
   await page.getByRole('menuitem', { name: 'CSV import settings…' }).click();
   const dialog = page.getByRole('dialog');
@@ -244,6 +244,25 @@ await step('an exported file imports back without changing anything', async () =
   await waitRun(started.run_id);
   const csv = (await download(started.run_id, 'export.csv')).toString();
   assert(csv.includes("true,-3.0,5,SKU-1,'=SUM(A1)"), csv);
+});
+
+await step("a row's menu offers Export to CSV and exports that record", async () => {
+  await page.goto(`${WEB}/explore?blueprint=${code}&version=${version}`);
+  await page.getByRole('button', { name: /^Record actions for .*SKU-5/ }).click({ timeout: 60_000 });
+  await page.getByRole('menuitem', { name: 'Export to CSV' }).waitFor({ timeout: 15_000 });
+  await page.keyboard.press('Escape');
+  const started = await api('POST', `/extensions/${EXTENSION}/export-csv-row/operations`, {
+    release_id: release,
+    operation_id: 'export-selection',
+    input: {},
+    idempotency_key: `export-row-${suffix}`,
+    selection: { blueprint_id: id, blueprint_version: version, context_id: null, record_ids: [recordIds[0]] },
+  });
+  const done = await waitRun(started.run_id);
+  assert.equal(done.status, 'completed', JSON.stringify(done));
+  assert.deepEqual(done.progress.outcome, { succeeded: 1, failed: 0, skipped: 0 });
+  const rows = (await download(started.run_id, 'export.csv')).toString().slice(1).trimEnd().split('\n');
+  assert.equal(rows.length, 2, rows.join('|'));
 });
 
 await step('a new blueprint revision asks for the settings again', async () => {

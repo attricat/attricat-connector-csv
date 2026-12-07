@@ -3,7 +3,7 @@
 Bring records into Attricat from CSV files and take them out again. People import and export from the Explorer; administrators can also declare repeatable jobs in a blueprint.
 
 - **Import a file** from the Explorer toolbar. New rows create records, and with a matching attribute chosen, existing records are updated.
-- **Export selected records** from the Explorer to a file that opens cleanly in a spreadsheet.
+- **Export records** from the Explorer, a selection or a single row, to a file that opens cleanly in a spreadsheet.
 - **Schedule imports and exports** per blueprint, with exports running per publication channel.
 - **See what went wrong.** Rejected rows are listed on the run, by row number and reason, and in a downloadable report, and the rest of the file still imports.
 
@@ -18,13 +18,14 @@ Install **CSV Import & Export** from **Manage → Extensions → Marketplace**, 
 | `attricat.read`, `attricat.write` | Read and write records. Runs from the Explorer are also limited to what the person who started them may do. |
 | `artifacts.read`, `artifacts.write` | Read the file being imported, and store exports and reports. |
 | `storage.extension` | Remember each blueprint's import settings. |
-| `client.explorer_action`, `client.explorer_bulk_action`, `client.action_dialog`, `client.files.upload`, `client.operations.start`, `client.notification` | Show the actions and the settings dialog, and start runs. |
+| `client.explorer_action`, `client.explorer_bulk_action`, `client.explorer_row_action`, `client.action_dialog`, `client.files.upload`, `client.operations.start`, `client.notification` | Show the actions and the settings dialog, and start runs. |
 
 ## Show the actions on a blueprint
 
-**Import CSV…**, **Import settings…** and **Export CSV…** appear in the
+**Import CSV…**, **CSV import settings…** and **Export to CSV** appear in the
 Explorer only for blueprints whose table view lists them (Attricat 1.8 or
-later):
+later). List only the ones you want: `export-csv` is the selection's
+**Actions** menu and `export-csv-row` each row's menu.
 
 ```yaml
 views:
@@ -34,6 +35,7 @@ views:
       - attricat-connector-csv/import-csv
       - attricat-connector-csv/import-settings-action
       - attricat-connector-csv/export-csv
+      - attricat-connector-csv/export-csv-row
 ```
 
 Without `columns`, the Explorer keeps its default columns. Blueprint jobs
@@ -90,7 +92,7 @@ If a file is too large to finish, the run stops with a report and the rows befor
 
 ## Export records
 
-Select up to 50 records in the Explorer and choose **Actions → Export to CSV**. When the run finishes, download `export.csv` from the notification or from **Profile → Extension runs**.
+Select up to 50 records in the Explorer and choose **Actions → Export to CSV**, or choose **Export to CSV** from a single row's menu. When the run finishes, download `export.csv` from the notification or from **Profile → Extension runs**.
 
 Columns are the selection's attribute codes, in alphabetical order, and values are those of the context you are viewing. A record that was deleted, that you can no longer see, or that is too large for one CSV row is left out, and the run names it. The file starts with a byte order mark so spreadsheets read it as UTF-8. It can be edited and imported back.
 
