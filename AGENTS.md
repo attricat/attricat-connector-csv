@@ -8,6 +8,10 @@ The extension targets `attricat:host@1.1.0` (`host_api` `^1.1`) with the
 `wit/attricat-host-1.1.0.wit` verbatim (`just check-wit`). Never copy the core
 repository's unreleased `wit-host/`, and never edit the vendored file by hand.
 
+Typed host calls (storage, connector scope, catalog batches) come from the
+SDK's `attricat-extension` crate, pinned to the same SDK release tag as the
+`@attricat/*` packages in `package.json`. Move them together.
+
 ## Limits worth remembering
 
 A call has 10 seconds and 1 billion fuel; going over quarantines the extension

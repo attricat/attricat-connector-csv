@@ -153,6 +153,11 @@ await step('Import CSV… creates records and reports rejected rows', async () =
   assert.deepEqual(done.progress.outcome, { succeeded: 2, failed: 2, skipped: 0 }, JSON.stringify(done.progress));
   const report = (await download(firstRun, 'rejections.csv')).toString();
   assert.match(report, /^row,error\n3,qty: invalid integer\n4,"expected 5 fields, found 6"\n$/);
+  // The run page lists the same rows, and the notification quotes the first.
+  assert.deepEqual(done.progress.results, [
+    { outcome: 'failed', message: 'Row 3: qty: invalid integer' },
+    { outcome: 'failed', message: 'Row 4: expected 5 fields, found 6' },
+  ]);
 });
 
 await step('a column no attribute fits stops the import and the report says why', async () => {
@@ -161,6 +166,8 @@ await step('a column no attribute fits stops the import and the report says why'
   assert.equal(done.status, 'completed', JSON.stringify(done));
   assert.deepEqual(done.progress.outcome, { succeeded: 0, failed: 1, skipped: 0 });
   assert.match((await download(runId, 'rejections.csv')).toString(), /nonsense/);
+  assert.equal(done.progress.results.length, 1, JSON.stringify(done.progress));
+  assert.match(done.progress.results[0].message, /nonsense/);
 });
 
 const page = await (async () => {
@@ -212,6 +219,7 @@ await step('Export to CSV writes the selected records for a spreadsheet', async 
   const done = await waitRun(started.run_id);
   assert.equal(done.status, 'completed', JSON.stringify(done));
   assert.deepEqual(done.progress.outcome, { succeeded: 3, failed: 0, skipped: 0 });
+  assert.equal(done.progress.results, undefined);
   const bytes = await download(started.run_id, 'export.csv');
   const csv = bytes.toString();
   console.log(csv.replace(/^/gm, '  | '));
@@ -246,6 +254,7 @@ await step('a new blueprint revision asks for the settings again', async () => {
   const done = await waitRun(runId);
   assert.deepEqual(done.progress.outcome, { succeeded: 0, failed: 1, skipped: 0 });
   assert.match((await download(runId, 'rejections.csv')).toString(), /new revision/);
+  assert.match(done.progress.results[0].message, /new revision/);
   await chooseKey();
 });
 

@@ -1,6 +1,6 @@
 //! Pure, host-independent CSV mapping. No ambient filesystem or network access.
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 
@@ -762,9 +762,103 @@ fn bounded(message: &str) -> &str {
     &message[..end]
 }
 
+/// How many failed rows or records a run names. The run page shows this many,
+/// and the counts still cover the rest.
+const MAX_FAILURES: usize = 50;
+/// A named failure's reason is cut to this many bytes, so the failures fit in
+/// the checkpoint and the progress, both bounded to 64 KiB.
+const MAX_FAILURE_BYTES: usize = 300;
+
+/// A failed row or record, kept in the checkpoint until the run ends.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Failed {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<String>,
+    pub message: String,
+}
+/// Names one more failure, while the run has named fewer than it shows.
+pub fn note_failure(failures: &mut Vec<Failed>, record_id: Option<&str>, message: &str) {
+    if failures.len() >= MAX_FAILURES {
+        return;
+    }
+    let mut end = message.len().min(MAX_FAILURE_BYTES);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    failures.push(Failed {
+        record_id: record_id.map(str::to_owned),
+        message: message[..end].to_owned(),
+    });
+}
+/// The run's counts and, as `results`, the failures it names: Attricat lists
+/// them on the run page and quotes the first in the run's notification.
+pub fn progress(
+    rows: u64,
+    succeeded: u64,
+    failed: u64,
+    total: Option<u64>,
+    failures: &[Failed],
+) -> String {
+    let mut progress = json!({
+        "completed": rows,
+        "outcome": { "succeeded": succeeded, "failed": failed, "skipped": 0 },
+    });
+    if let Some(total) = total {
+        progress["total"] = Value::from(total);
+    }
+    if !failures.is_empty() {
+        let results: Vec<Value> = failures
+            .iter()
+            .map(|failure| {
+                let mut result = json!({ "outcome": "failed", "message": failure.message });
+                if let Some(record_id) = &failure.record_id {
+                    result["record_id"] = json!(record_id);
+                }
+                result
+            })
+            .collect();
+        progress["results"] = Value::from(results);
+    }
+    progress.to_string()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_names_failures_as_results() {
+        let mut failures = Vec::new();
+        note_failure(&mut failures, None, "Row 3: qty: invalid integer");
+        note_failure(&mut failures, Some("r1"), "This record was deleted.");
+        let reported: Value = serde_json::from_str(&progress(4, 2, 2, Some(4), &failures)).unwrap();
+        assert_eq!(
+            reported,
+            json!({
+                "completed": 4,
+                "total": 4,
+                "outcome": { "succeeded": 2, "failed": 2, "skipped": 0 },
+                "results": [
+                    { "outcome": "failed", "message": "Row 3: qty: invalid integer" },
+                    { "outcome": "failed", "record_id": "r1", "message": "This record was deleted." },
+                ],
+            })
+        );
+        let empty: Value = serde_json::from_str(&progress(1, 1, 0, None, &[])).unwrap();
+        assert!(empty.get("results").is_none());
+    }
+
+    #[test]
+    fn failures_are_bounded_in_number_and_size() {
+        let mut failures = Vec::new();
+        for _ in 0..MAX_FAILURES + 5 {
+            note_failure(&mut failures, None, &"ż".repeat(MAX_FAILURE_BYTES));
+        }
+        assert_eq!(failures.len(), MAX_FAILURES);
+        assert!(failures[0].message.len() <= MAX_FAILURE_BYTES);
+        let checkpoint = serde_json::to_string(&failures).unwrap();
+        assert!(checkpoint.len() < 24 * 1024, "{}", checkpoint.len());
+    }
     use serde_json::json;
     fn profile() -> ImportProfile {
         ImportProfile {

@@ -1,13 +1,16 @@
 //! Imports: a profile-driven connector job, or a file a person chose in the Explorer.
-use crate::attricat::host::api;
 use crate::attricat::host::outcomes::{Failure, Retry};
 use crate::attricat::host::{artifacts, attricat, attricat_data, clock, selection};
 use crate::exports::attricat::host::deferrable_operations::{BatchOutcome, OperationRequest};
-use crate::{checkpoint, diagnostic, parse, progress, rejected, retry, schema, state};
+use crate::{
+    Failed, checkpoint, diagnostic, note_failure, parse, progress, rejected, retry, schema, state,
+    storage,
+};
 use attricat_csv_core::{
     CsvReader, EmptyPolicy, Error, ImportProfile, MappedRow, Mapping, Plan, Position,
     UnknownHeaders, check_schema, columns_from_headers, report_rows,
 };
+use attricat_extension::{Batch, Intent, IntentOutcome, IntentStatus, Scalar};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -44,6 +47,23 @@ struct State {
     rows: u64,
     imported: u64,
     rejected: u64,
+    /// The first rejected rows, with their reasons, for the run page.
+    failures: Vec<Failed>,
+}
+impl State {
+    fn reject(&mut self, row: u64, reason: &str) {
+        self.rejected += 1;
+        note_failure(&mut self.failures, None, &format!("Row {row}: {reason}"));
+    }
+    fn progress(&self) -> String {
+        progress(
+            self.rows,
+            self.imported,
+            self.rejected,
+            None,
+            &self.failures,
+        )
+    }
 }
 
 fn now_ms() -> u64 {
@@ -177,54 +197,41 @@ struct FileWriter<'a> {
     context_id: &'a str,
     lookup_attribute_id: Option<&'a str>,
 }
-#[derive(Deserialize)]
-struct Outcome {
-    intent_key: String,
-    status: String,
-    error: Option<String>,
-}
 impl FileWriter<'_> {
-    fn intent(&self, row: &MappedRow) -> Value {
-        let values: Vec<Value> = row
+    fn intent(&self, row: &MappedRow) -> Intent {
+        let values: Vec<Scalar> = row
             .values
             .iter()
-            .map(|(code, value)| {
-                json!({
-                    "kind": "scalar",
-                    "attribute_code": code,
-                    "context_id": self.context_id,
-                    "value": value,
-                })
-            })
+            .map(|(code, value)| Scalar::new(code, self.context_id, value.clone()))
             .collect();
-        let mut intent = json!({
-            "kind": "create",
-            "intent_key": format!("row-{}", row.row),
-            "blueprint_id": self.blueprint_id,
-            "blueprint_version": self.blueprint_version,
-            "values": values,
-        });
-        if let (Some(attribute), Some(key)) = (self.lookup_attribute_id, &row.key) {
-            intent["kind"] = json!("upsert");
-            intent["lookup_attribute_id"] = json!(attribute);
-            intent["lookup_value"] = json!(key);
+        let intent_key = format!("row-{}", row.row);
+        match (self.lookup_attribute_id, &row.key) {
+            (Some(attribute), Some(key)) => Intent::upsert(
+                &intent_key,
+                self.blueprint_id,
+                self.blueprint_version,
+                attribute,
+                key,
+                &values,
+            ),
+            _ => Intent::create(
+                &intent_key,
+                self.blueprint_id,
+                self.blueprint_version,
+                &values,
+            ),
         }
-        intent
     }
 }
 impl Writer for FileWriter<'_> {
     fn write(&self, rows: &[MappedRow], _deadline: u64) -> Result<Vec<(u64, String)>, Failure> {
-        let intents: Vec<Value> = rows.iter().map(|row| self.intent(row)).collect();
-        let body = json!({"operation": "batch", "batch": {
-            "batch_key": self.request.batch_key,
-            "dry_run": false,
-            "intents": intents,
-        }});
-        let raw = attricat_data::batch(&body.to_string()).map_err(|error| retry(&error))?;
-        let outcomes: Vec<Outcome> = parse(&raw, "invalid host batch outcome")?;
+        let intents = rows.iter().map(|row| self.intent(row)).collect();
+        let batch = Batch::new(&self.request.batch_key, intents);
+        let raw = attricat_data::batch(&batch.to_request()).map_err(|error| retry(&error))?;
+        let outcomes: Vec<IntentOutcome> = parse(&raw, "invalid host batch outcome")?;
         Ok(outcomes
             .into_iter()
-            .filter(|outcome| outcome.status == "rejected")
+            .filter(|outcome| outcome.status == IntentStatus::Rejected)
             .map(|outcome| {
                 let row = outcome.intent_key.trim_start_matches("row-");
                 (
@@ -311,10 +318,12 @@ fn run_batch(
     }
     s.position = reader.position();
     s.rows += read as u64;
-    s.rejected += rejections.len() as u64;
+    for (row, reason) in &rejections {
+        s.reject(*row, reason);
+    }
     Ok(BatchOutcome {
         checkpoint: checkpoint(&s)?,
-        progress: progress(s.rows, s.imported, s.rejected, None),
+        progress: s.progress(),
         done,
         resume_after_ms: None,
     })
@@ -366,13 +375,14 @@ struct ImportKey {
 }
 
 fn import_key(blueprint_id: &str) -> Result<Option<ImportKey>, Failure> {
-    #[derive(Deserialize)]
-    struct Entry {
-        value: ImportKey,
-    }
-    let request = json!({ "key": format!("import-key:{blueprint_id}") }).to_string();
-    let raw = api::call("storage.get.v1", &request).map_err(|error| retry(&error))?;
-    Ok(parse::<Option<Entry>>(&raw, "invalid import settings")?.map(|entry| entry.value))
+    let entry = storage()
+        .get::<Value>(&format!("import-key:{blueprint_id}"))
+        .map_err(|error| retry(&error))?;
+    // Settings that can't be read end the run, rather than retrying it.
+    entry
+        .map(|entry| serde_json::from_value(entry.value))
+        .transpose()
+        .map_err(|_| rejected("invalid_response", "invalid import settings"))
 }
 
 /// A person sees only that a failed run failed, and can't download anything from
@@ -387,10 +397,12 @@ pub fn file_batch(request: &OperationRequest) -> Result<BatchOutcome, Failure> {
                 .map_err(|error| retry(&error.to_string()))?;
             artifacts::append_output(REPORT, "text/csv", &request.batch_key, &data)
                 .map_err(|error| retry(&error))?;
+            // The reason is about the whole file, so it isn't given a row.
             s.rejected += 1;
+            note_failure(&mut s.failures, None, reason);
             Ok(BatchOutcome {
                 checkpoint: checkpoint(&s)?,
-                progress: progress(s.rows, s.imported, s.rejected, None),
+                progress: s.progress(),
                 done: true,
                 resume_after_ms: None,
             })

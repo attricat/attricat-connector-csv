@@ -5,7 +5,7 @@ Bring records into Attricat from CSV files and take them out again. People impor
 - **Import a file** from the Explorer toolbar. New rows create records, and with a matching attribute chosen, existing records are updated.
 - **Export selected records** from the Explorer to a file that opens cleanly in a spreadsheet.
 - **Schedule imports and exports** per blueprint, with exports running per publication channel.
-- **See what went wrong.** Rejected rows are listed in a downloadable report, by row number and reason, and the rest of the file still imports.
+- **See what went wrong.** Rejected rows are listed on the run, by row number and reason, and in a downloadable report, and the rest of the file still imports.
 
 Needs Attricat with host API 1.1. It makes no network requests: files stay in Attricat's own storage.
 
@@ -43,7 +43,7 @@ Without `columns`, the Explorer keeps its default columns. Blueprint jobs
 
 1. In the Explorer, open a blueprint and choose **Extension actions → Import CSV…**. This needs write access across the workspace, because an import can create records.
 2. Pick a `.csv` file. The import runs in the background, in the context you are viewing.
-3. Follow it under **Profile → Extension runs**. If rows were rejected, download `rejections.csv` from the run. If the file couldn't be imported at all, for example because of an unknown column, the report says why.
+3. Follow it under **Profile → Extension runs**. If rows were rejected, the run lists the first 50 with their reasons, its notification quotes the first, and `rejections.csv` holds them all. If the file couldn't be imported at all, for example because of an unknown column, the run and the report say why.
 
 The file's first row names its columns, and each column is named after an **attribute code** (`sku`, not `SKU code`). Case and surrounding spaces are ignored.
 
@@ -92,7 +92,7 @@ If a file is too large to finish, the run stops with a report and the rows befor
 
 Select up to 50 records in the Explorer and choose **Actions → Export to CSV**. When the run finishes, download `export.csv` from the notification or from **Profile → Extension runs**.
 
-Columns are the selection's attribute codes, in alphabetical order, and values are those of the context you are viewing. The file starts with a byte order mark so spreadsheets read it as UTF-8. It can be edited and imported back.
+Columns are the selection's attribute codes, in alphabetical order, and values are those of the context you are viewing. A record that was deleted, that you can no longer see, or that is too large for one CSV row is left out, and the run names it. The file starts with a byte order mark so spreadsheets read it as UTF-8. It can be edited and imported back.
 
 To export a whole blueprint, use an export job, below.
 
@@ -140,6 +140,7 @@ connector_jobs:
 - `business_key` must be a writable text column. A job always updates or creates by it. Headers are matched exactly, and the order of `columns` is the order of an export's columns.
 - An export creates one run per enabled publication channel, or only for the channel named as `context`, with the records published there and values resolved through the channel's context.
 - An export has no selection limit; it reads every published record in batches. Records changed or published while it runs may or may not be included.
+- An export job with a `trigger` runs when its records change, and that run's file holds only the records that changed. Scheduled and manual runs export every record.
 - A job's report can't name the reason a row was refused by Attricat, only its row number. Rows refused by the import itself, such as an invalid number, do name it.
 - Re-running an unchanged import file updates the same records again. Scheduled runs aren't skipped when the file hasn't changed.
 

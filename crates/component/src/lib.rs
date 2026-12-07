@@ -1,16 +1,19 @@
 //! Server operation component. All I/O is mediated by the host WIT imports.
 wit_bindgen::generate!({ path: "wit", world: "outcome-extension" });
 use attricat::host::outcomes::{Failure, Rejection, Retry};
+pub(crate) use attricat_csv_core::{Failed, note_failure, progress};
 use exports::attricat::host::deferrable_operations::{BatchOutcome, Guest, OperationRequest};
 use exports::attricat::host::{command_handler, event_handler};
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::json;
 
 mod export;
 mod import;
 
 struct Component;
 export!(Component);
+// Typed `api.call`s from the SDK: `storage()` and `connector_scope()`.
+attricat_extension::host!(attricat::host::api);
 
 /// Operation handlers declared in `manifest.json`.
 const IMPORT: &str = "import";
@@ -60,16 +63,6 @@ fn schema(
     let raw = attricat::host::attricat::schema(blueprint, version, context)
         .map_err(|error| retry(&error))?;
     Ok(parse::<Schema>(&raw, "invalid host schema")?.attributes)
-}
-fn progress(rows: u64, succeeded: u64, failed: u64, total: Option<u64>) -> String {
-    let mut progress = json!({
-        "completed": rows,
-        "outcome": { "succeeded": succeeded, "failed": failed, "skipped": 0 },
-    });
-    if let Some(total) = total {
-        progress["total"] = Value::from(total);
-    }
-    progress.to_string()
 }
 fn checkpoint<T: serde::Serialize>(state: &T) -> Result<String, Failure> {
     serde_json::to_string(state).map_err(|error| rejected("invalid_checkpoint", &error.to_string()))

@@ -1,8 +1,11 @@
 //! Exports: a profile-driven connector job, or the records a person selected.
 use crate::attricat::host::outcomes::Failure;
-use crate::attricat::host::{api, artifacts, attricat, selection};
+use crate::attricat::host::{artifacts, attricat, selection};
 use crate::exports::attricat::host::deferrable_operations::{BatchOutcome, OperationRequest};
-use crate::{checkpoint, parse, progress, rejected, retry, schema, state};
+use crate::{
+    Failed, checkpoint, connector_scope, note_failure, parse, progress, rejected, retry, schema,
+    state,
+};
 use attricat_csv_core::{ExportProfile, check_schema, encode_rows, export_row, selection_cell};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -31,6 +34,8 @@ struct State {
     header: bool,
     /// The columns of a selection export, once read.
     columns: Vec<String>,
+    /// The first selected records left out, with their reasons, for the run page.
+    failures: Vec<Failed>,
 }
 
 fn append(request: &OperationRequest, bytes: &[u8]) -> Result<(), Failure> {
@@ -107,8 +112,7 @@ pub fn profile_batch(request: &OperationRequest) -> Result<BatchOutcome, Failure
     let input = input(request)?;
     let profile = &input.profile;
     let mut s: State = state(request)?;
-    let scope = api::call("connector.scope.v1", "{}").map_err(|error| retry(&error))?;
-    let scoped = parse::<Value>(&scope, "invalid host scope")?.is_object();
+    let scoped = connector_scope().map_err(|error| retry(&error))?.is_some();
     let header: Vec<&str> = profile.columns.iter().map(|c| c.header.as_str()).collect();
     let mut limit = PAGE_ROWS;
     let (page, bytes) = loop {
@@ -137,7 +141,7 @@ pub fn profile_batch(request: &OperationRequest) -> Result<BatchOutcome, Failure
     s.cursor = page.next_cursor.unwrap_or_default();
     Ok(BatchOutcome {
         checkpoint: checkpoint(&s)?,
-        progress: progress(s.rows, s.rows, 0, None),
+        progress: progress(s.rows, s.rows, 0, None, &[]),
         done: s.cursor.is_empty(),
         resume_after_ms: None,
     })
@@ -145,6 +149,8 @@ pub fn profile_batch(request: &OperationRequest) -> Result<BatchOutcome, Failure
 
 #[derive(Deserialize)]
 struct Member {
+    #[serde(default)]
+    record_id: Option<String>,
     status: String,
     #[serde(default)]
     values: Map<String, Value>,
@@ -153,6 +159,17 @@ struct Member {
 struct Members {
     records: Vec<Member>,
     next_cursor: Option<String>,
+}
+/// Why a selected record is left out of the file, for the person who chose it.
+fn left_out(status: &str) -> &'static str {
+    match status {
+        "unavailable" => "You can no longer see this record, so it was left out.",
+        "deleted" => "This record was deleted, so it was left out.",
+        "too_large" | "row_too_large" => {
+            "This record is too large for one CSV row, so it was left out."
+        }
+        _ => "This record could not be exported.",
+    }
 }
 fn read_members(cursor: &str, limit: u32) -> Result<Members, Failure> {
     let raw = selection::page(cursor, limit).map_err(|error| retry(&error))?;
@@ -221,10 +238,24 @@ pub fn selection_batch(request: &OperationRequest) -> Result<BatchOutcome, Failu
                 }
                 // A record too large for one output chunk counts as failed.
                 s.failed += 1;
+                for member in &page.records {
+                    note_failure(
+                        &mut s.failures,
+                        member.record_id.as_deref(),
+                        left_out("row_too_large"),
+                    );
+                }
             } else {
                 append(request, &bytes)?;
                 s.rows += rows.len() as u64;
                 s.failed += page.records.len() as u64 - rows.len() as u64;
+                for member in page.records.iter().filter(|m| m.status != "available") {
+                    note_failure(
+                        &mut s.failures,
+                        member.record_id.as_deref(),
+                        left_out(&member.status),
+                    );
+                }
             }
             s.cursor = page.next_cursor.clone().unwrap_or_default();
             break page.next_cursor.is_none();
@@ -232,7 +263,13 @@ pub fn selection_batch(request: &OperationRequest) -> Result<BatchOutcome, Failu
     };
     Ok(BatchOutcome {
         checkpoint: checkpoint(&s)?,
-        progress: progress(s.rows + s.failed, s.rows, s.failed, Some(total)),
+        progress: progress(
+            s.rows + s.failed,
+            s.rows,
+            s.failed,
+            Some(total),
+            &s.failures,
+        ),
         done,
         resume_after_ms: None,
     })
