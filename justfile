@@ -37,7 +37,7 @@ build-server:
   fi
 
 # The WIT must stay a verbatim copy of the SDK's released snapshot.
-check-wit sdk="../attricat-extension-sdk":
+check-wit sdk="../../attricat-extension-sdk":
   diff {{sdk}}/wit/attricat-host-1.1.0.wit crates/component/wit/attricat-extension.wit
 
 build: build-server
