@@ -101,7 +101,7 @@ await step('sideload, grant and enable', async () => {
     await api('POST', `/extensions/${EXTENSION}/grants`, { grant_kind: 'capability', grant_id });
   }
   await api('POST', `/extensions/${EXTENSION}/enable`);
-  const runtime = await api('GET', '/extensions/runtime');
+  const runtime = (await api('GET', '/extensions/runtime')).items;
   release = runtime.find((item) => item.extension_id === EXTENSION).release_id;
 });
 
@@ -205,7 +205,7 @@ await step('with a key, Import CSV… updates matches, keeps empty cells and cre
 
 let recordIds = [];
 await step('Export to CSV writes the selected records for a spreadsheet', async () => {
-  const found = await api('POST', '/v1/records/search', { blueprint: { code } });
+  const found = await api('POST', '/records/search', { blueprint: { code } });
   const items = found.items ?? found.records ?? found.results;
   recordIds = items.map((item) => item.id ?? item.record?.id);
   assert.equal(recordIds.length, 3, JSON.stringify(items).slice(0, 300));
@@ -299,7 +299,7 @@ attributes:
   });
   await api('POST', `/blueprints/${holder.blueprint.id}/versions/${holder.blueprint.version}/publish`);
   const context = (await api('GET', '/contexts')).items?.find?.((c) => c.code === 'default');
-  const holderRecord = await api('POST', '/v1/records', {
+  const holderRecord = await api('POST', '/records', {
     blueprint: { code: holderCode },
     values: [{ kind: 'scalar', attribute_code: 'name', context_id: context?.id, value: 'feed' }],
   });
@@ -339,7 +339,7 @@ attributes:
   const next = await api('POST', `/blueprints/${id}/versions`, { definition: definition(jobs, 3) });
   await api('POST', `/blueprints/${id}/versions/${next.blueprint.version}/publish`);
   version = next.blueprint.version;
-  const listed = await api('GET', `/blueprints/${id}/connector-jobs`);
+  const listed = (await api('GET', `/blueprints/${id}/connector-jobs`)).items;
   const job = (name) => (listed.items ?? listed).find((item) => item.code === name);
   const importRuns = await api('POST', `/blueprint-connector-jobs/${job('csv_import').id}/run`, { idempotency_key: `i-${suffix}` });
   const importRun = await poll(
@@ -349,13 +349,13 @@ attributes:
   );
   assert.equal(importRun.status, 'completed', JSON.stringify(importRun));
   assert.deepEqual(importRun.progress.outcome, { succeeded: 2, failed: 3, skipped: 0 }, JSON.stringify(importRun.progress));
-  const channels = await api('GET', '/publication-channels');
+  const channels = (await api('GET', '/publication-channels')).items;
   console.log(`  ${(channels.items ?? channels).length} channels`);
   const exportRuns = await api('POST', `/blueprint-connector-jobs/${job('csv_export').id}/run`, { idempotency_key: `e-${suffix}` });
   for (const runId of exportRuns.run_ids) {
     const done = await poll('export job', () => api('GET', `/extension-operation-runs/${runId}`), finished);
     assert.equal(done.status, 'completed', JSON.stringify(done));
-    const items = await api('GET', `/extension-operation-runs/${runId}/artifacts`);
+    const items = (await api('GET', `/extension-operation-runs/${runId}/artifacts`)).items;
     const csv = await request('GET', `/extension-operation-runs/${runId}/artifacts/${items[0].id}/download`);
     assert.equal(csv.toString(), '\uFEFFSKU,Qty\n', 'nothing is published to the channel yet');
   }
