@@ -459,16 +459,18 @@ await step('a file of 9 MB with long cells imports, and never quarantines', asyn
   await notQuarantined();
 });
 
-await step('everything exports again within the host limits', async () => {
+await step('50,000 records export again within the host limits', async () => {
+  // The rows of the first file: with the others, the search would find more than an export takes.
   const before = Date.now();
   const done = await waitRun(
     await start('export-dialog', 'export-file', { separator: 'comma' }, {
-      selection: { search: { blueprint: { code } } },
+      selection: { search: { blueprint: { code }, query: 'sku:BULK-*' } },
     }),
     1_500_000,
   );
   console.log(`  ${((Date.now() - before) / 1000).toFixed(0)} s, ${JSON.stringify(done.progress.outcome)}`);
   assert.equal(done.status, 'completed', JSON.stringify(done).slice(0, 600));
+  assert.equal(done.progress.outcome.succeeded, 50_000);
   await notQuarantined();
 });
 
