@@ -1,4 +1,6 @@
 import { register } from '@attricat/extension';
-import { ImportSettings } from './ImportSettings';
+import { ExportDialog } from './ExportDialog';
+import { ImportDialog } from './ImportDialog';
 
-register('import-settings', ImportSettings);
+register('import-dialog', ImportDialog);
+register('export-dialog', ExportDialog);

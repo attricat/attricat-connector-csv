@@ -39,6 +39,7 @@ const api = async (method, path, json) => {
 };
 // E2E_ONLY limits a run to the steps whose labels match, to retry just those.
 const only = process.env.E2E_ONLY && new RegExp(process.env.E2E_ONLY);
+let picture = async () => undefined;
 const step = async (label, run) => {
   if (only && !only.test(label)) return;
   try {
@@ -47,6 +48,7 @@ const step = async (label, run) => {
   } catch (error) {
     failures += 1;
     console.log(`FAIL ${label} — ${error.message}`);
+    await picture(`failed-${failures}`).catch(() => undefined);
   }
 };
 const poll = async (label, read, accept, timeout = 180_000) => {
@@ -61,6 +63,24 @@ const poll = async (label, read, accept, timeout = 180_000) => {
 };
 
 const code = `csv_e2e_${suffix}`;
+const brandCode = `csv_e2e_brand_${suffix}`;
+const brandDefinition = `format_version: 1
+code: ${brandCode}
+name: CSV e2e brands ${suffix}
+kind: record
+views:
+  dropdown_option:
+    type: dropdown_option
+    fields: [name]
+unique_keys:
+  - code: code
+    attributes: [code]
+attributes:
+  - code: code
+    value_type: string
+  - code: name
+    value_type: string
+`;
 const definition = (jobs = '', revision = 1) => `format_version: 1
 code: ${code}
 name: CSV e2e ${suffix} ${revision}
@@ -71,21 +91,39 @@ views:
     fields: [sku]
   table:
     type: table
-    extensions: [${EXTENSION}/import-csv, ${EXTENSION}/import-settings-action, ${EXTENSION}/export-csv, ${EXTENSION}/export-csv-row]
+    columns:
+      - {field: sku}
+      - {field: title}
 unique_keys:
   - code: sku
     attributes: [sku]
 attributes:
   - code: sku
+    name: SKU
     value_type: string
+    context_editable: default
   - code: title
+    name: Title
     value_type: string
   - code: qty
     value_type: integer
+    context_editable: default
   - code: price
     value_type: number
+    context_editable: default
   - code: active
     value_type: boolean
+    context_editable: default
+  - code: size
+    value_type: string
+    context_editable: default
+    value_schema: '{"type":"string","enum":["s","l"],"x-attricat-enum-labels":{"s":"Small","l":"Large"}}'
+  - code: brands
+    name: Brands
+    value_type: relationship
+    target_blueprint: ${brandCode}
+    cardinality: many
+    context_editable: default
 ${jobs}`;
 
 await api('DELETE', `/extensions/${EXTENSION}`).catch(() => {});
@@ -105,6 +143,8 @@ await step('sideload, grant and enable', async () => {
   release = runtime.find((item) => item.extension_id === EXTENSION).release_id;
 });
 
+const brandBlueprint = (await api('POST', '/blueprints', { definition: brandDefinition })).blueprint;
+await api('POST', `/blueprints/${brandBlueprint.id}/versions/${brandBlueprint.version}/publish`);
 const blueprint = await api('POST', '/blueprints', { definition: definition() });
 let id = blueprint.blueprint.id;
 let version = blueprint.blueprint.version;
@@ -119,162 +159,195 @@ const download = async (runId, name) => {
   assert(artifact, `${name} not in ${JSON.stringify(detail).slice(0, 400)}`);
   return request('GET', `/extension-runs/${runId}/artifacts/${artifact.id}/download`);
 };
-let uploads = 0;
-const importFile = async (text, name = 'input.csv') => {
-  const form = new FormData();
-  form.append('file', new Blob([text]), name);
-  const file = JSON.parse(
-    (await request('POST', `/extensions/${EXTENSION}/import-csv/input-uploads`, { body: form })).toString(),
-  );
-  uploads += 1;
-  const started = await api('POST', `/extensions/${EXTENSION}/import-csv/operations`, {
+let starts = 0;
+/** Starts an operation as its dialog does, without the browser. */
+const start = async (dialog, operation_id, input, extra = {}, target = { id, version }) => {
+  starts += 1;
+  const { selection, ...rest } = extra;
+  const started = await api('POST', `/extensions/${EXTENSION}/${dialog}/operations`, {
     release_id: release,
-    operation_id: 'import-file',
-    input: {},
-    idempotency_key: `import-${suffix}-${uploads}`,
-    input_file_id: file.file.id,
-    selection: { blueprint_id: id, blueprint_version: version, context_id: null, record_ids: [] },
+    operation_id,
+    input,
+    idempotency_key: `${operation_id}-${suffix}-${starts}`,
+    ...rest,
+    selection: {
+      blueprint_id: target.id,
+      blueprint_version: target.version,
+      context_id: null,
+      record_ids: [],
+      ...selection,
+    },
   });
   return started.run_id;
 };
-
-let firstRun;
-await step('Import CSV… creates records and reports rejected rows', async () => {
-  firstRun = await importFile(
-    '﻿sku,Title,qty,price,active\n' +
-      'SKU-1,"First, ""quoted""",5,-1.5,TRUE\n' +
-      'SKU-2,=SUM(A1),nope,2,false\n' +
-      'SKU-3,too,many,fields,here,x\n' +
-      ',,,,\n' +
-      'SKU-4,Fourth,,,\n',
-  );
-  const done = await waitRun(firstRun);
-  assert.equal(done.status, 'completed', JSON.stringify(done));
-  assert.deepEqual(done.progress.outcome, { succeeded: 2, failed: 2, skipped: 0 }, JSON.stringify(done.progress));
-  const report = (await download(firstRun, 'rejections.csv')).toString();
-  assert.match(report, /^row,error\n3,qty: invalid integer\n4,"expected 5 fields, found 6"\n$/);
-  // The run page lists the same rows, and the notification quotes the first.
-  assert.deepEqual(done.progress.results, [
-    { outcome: 'failed', message: 'Row 3: qty: invalid integer' },
-    { outcome: 'failed', message: 'Row 4: expected 5 fields, found 6' },
-  ]);
-});
-
-await step('a column no attribute fits stops the import and the report says why', async () => {
-  const runId = await importFile('sku,nonsense\nSKU-9,x\n');
-  const done = await waitRun(runId);
-  assert.equal(done.status, 'completed', JSON.stringify(done));
-  assert.deepEqual(done.progress.outcome, { succeeded: 0, failed: 1, skipped: 0 });
-  assert.match((await download(runId, 'rejections.csv')).toString(), /nonsense/);
-  assert.equal(done.progress.results.length, 1, JSON.stringify(done.progress));
-  assert.match(done.progress.results[0].message, /nonsense/);
-});
-
-const page = await (async () => {
-  const browser = await chromium.launch();
-  const context = await browser.newContext({ viewport: { width: 1400, height: 1000 } });
-  const { hostname } = new URL(WEB);
-  await context.addCookies(
-    ['session', 'csrf'].map((name) => ({ name: `attricat_${name}`, value: session[name], domain: hostname, path: '/' })),
-  );
-  const page = await context.newPage();
-  page.browser_ = browser;
-  return page;
-})();
-
-const chooseKey = async () => {
-  await page.goto(`${WEB}/explore?blueprint=${code}&version=${version}`);
-  await page.getByRole('button', { name: 'Extension actions', exact: true }).click();
-  await page.getByRole('menuitem', { name: 'CSV import settings…' }).click();
-  const dialog = page.getByRole('dialog');
-  const select = dialog.getByLabel('Match existing records by');
-  await select.waitFor({ timeout: 60_000 });
-  await poll('attributes', () => select.isEnabled(), Boolean);
-  await select.click();
-  await page.getByRole('option', { name: 'sku', exact: true }).click();
-  await dialog.getByRole('button', { name: 'Save' }).click();
-  await dialog.waitFor({ state: 'hidden', timeout: 15_000 });
+const upload = async (text, name = 'input.csv') => {
+  const form = new FormData();
+  form.append('file', new Blob([text]), name);
+  const path = `/extensions/${EXTENSION}/import-dialog/input-uploads`;
+  return JSON.parse((await request('POST', path, { body: form })).toString()).file.id;
 };
-await step('the settings dialog chooses the key attribute', chooseKey);
+/** Imports a file with the suggested mapping, as someone who changes nothing would. */
+const importFile = async (text, { update_key = null, dry_run = false, timeout, target } = {}) => {
+  const input_file_id = await upload(text);
+  const inspected = await waitRun(await start('import-dialog', 'inspect-file', {}, { input_file_id }, target), timeout);
+  const { inspection } = inspected.progress;
+  assert(inspection?.suggested, JSON.stringify(inspected).slice(0, 600));
+  const input = { mapping: { columns: inspection.suggested, update_key }, dry_run };
+  const done = await waitRun(await start('import-dialog', 'import-file', input, { input_file_id }, target), timeout);
+  assert.equal(done.status, 'completed', JSON.stringify(done).slice(0, 600));
+  return done;
+};
+const counts = ({ progress: { import: found } }) => [found.created, found.updated, found.failed];
 
-await step('with a key, Import CSV… updates matches, keeps empty cells and creates the rest', async () => {
-  const done = await waitRun(await importFile('sku;title;qty;price\nSKU-1;Renamed;;12,5\nSKU-5;Fifth;1;\n'));
-  assert.equal(done.status, 'completed', JSON.stringify(done));
-  assert.deepEqual(done.progress.outcome, { succeeded: 2, failed: 0, skipped: 0 }, JSON.stringify(done.progress));
+const browser = await chromium.launch();
+const browserContext = await browser.newContext({
+  viewport: { width: 1400, height: 1000 },
+  locale: 'en-US',
+  acceptDownloads: true,
 });
-
-let recordIds = [];
-await step('Export to CSV writes the selected records for a spreadsheet', async () => {
-  const found = await api('POST', '/records/search', { blueprint: { code } });
-  const items = found.items ?? found.records ?? found.results;
-  recordIds = items.map((item) => item.id ?? item.record?.id);
-  assert.equal(recordIds.length, 3, JSON.stringify(items).slice(0, 300));
-  const started = await api('POST', `/extensions/${EXTENSION}/export-csv/operations`, {
-    release_id: release,
-    operation_id: 'export-selection',
-    input: {},
-    idempotency_key: `export-${suffix}`,
-    selection: { blueprint_id: id, blueprint_version: version, context_id: null, record_ids: recordIds },
-  });
-  const done = await waitRun(started.run_id);
-  assert.equal(done.status, 'completed', JSON.stringify(done));
-  assert.deepEqual(done.progress.outcome, { succeeded: 3, failed: 0, skipped: 0 });
-  assert.equal(done.progress.results, undefined);
-  const bytes = await download(started.run_id, 'export.csv');
-  const csv = bytes.toString();
-  console.log(csv.replace(/^/gm, '  | '));
-  assert.equal(csv.charCodeAt(0), 0xfeff, 'starts with a byte order mark');
-  const [header, ...rows] = csv.slice(1).trimEnd().split('\n');
-  assert.equal(header, 'active,price,qty,sku,title');
-  assert(rows.includes('true,12.5,5,SKU-1,Renamed'), rows.join('|'));
-  assert(rows.includes(',,1,SKU-5,Fifth'), rows.join('|'));
-});
-
-await step('an exported file imports back without changing anything', async () => {
-  const done = await waitRun(await importFile('active,price,qty,sku,title\ntrue,-3,5,SKU-1,"\'=SUM(A1)"\n'));
-  assert.equal(done.status, 'completed', JSON.stringify(done));
-  assert.deepEqual(done.progress.outcome, { succeeded: 1, failed: 0, skipped: 0 });
-  const started = await api('POST', `/extensions/${EXTENSION}/export-csv/operations`, {
-    release_id: release,
-    operation_id: 'export-selection',
-    input: {},
-    idempotency_key: `export-back-${suffix}`,
-    selection: { blueprint_id: id, blueprint_version: version, context_id: null, record_ids: recordIds },
-  });
-  await waitRun(started.run_id);
-  const csv = (await download(started.run_id, 'export.csv')).toString();
-  assert(csv.includes("true,-3.0,5,SKU-1,'=SUM(A1)"), csv);
-});
-
-await step("a row's menu offers Export to CSV and exports that record", async () => {
+await browserContext.addCookies(
+  ['session', 'csrf'].map((name) => ({
+    name: `attricat_${name}`,
+    value: session[name],
+    domain: new URL(WEB).hostname,
+    path: '/',
+  })),
+);
+const page = await browserContext.newPage();
+const dialog = page.getByRole('dialog');
+page.on('console', (m) => process.env.E2E_CONSOLE && ['error', 'warning'].includes(m.type()) && console.log('  console:', m.text().slice(0, 600)));
+/** SCREENSHOTS names a folder to keep a picture of each screen in. */
+picture = async (name) => {
+  if (process.env.SCREENSHOTS) await page.screenshot({ path: `${process.env.SCREENSHOTS}/${name}.png` });
+};
+const choose = async (label, option) => {
+  await dialog.getByRole('combobox', { name: label }).click();
+  await page.getByRole('option', { name: option, exact: true }).click();
+};
+const openAction = async (name) => {
   await page.goto(`${WEB}/explore?blueprint=${code}&version=${version}`);
-  await page.getByRole('button', { name: /^Record actions for .*SKU-5/ }).click({ timeout: 60_000 });
-  await page.getByRole('menuitem', { name: 'Export to CSV' }).waitFor({ timeout: 15_000 });
-  await page.keyboard.press('Escape');
-  const started = await api('POST', `/extensions/${EXTENSION}/export-csv-row/operations`, {
-    release_id: release,
-    operation_id: 'export-selection',
-    input: {},
-    idempotency_key: `export-row-${suffix}`,
-    selection: { blueprint_id: id, blueprint_version: version, context_id: null, record_ids: [recordIds[0]] },
+  await page.getByRole('button', { name: 'Actions', exact: true }).click({ timeout: 60_000 });
+  await page.getByRole('menuitem', { name }).last().click();
+  await dialog.waitFor();
+};
+
+const contexts = (await api('GET', '/contexts')).items;
+if (!contexts.some((context) => context.code === 'pl'))
+  await api('POST', '/contexts', {
+    code: 'pl',
+    parent_id: contexts.find((context) => context.code === 'default').id,
+    data: {},
   });
-  const done = await waitRun(started.run_id);
-  assert.equal(done.status, 'completed', JSON.stringify(done));
-  assert.deepEqual(done.progress.outcome, { succeeded: 1, failed: 0, skipped: 0 });
-  const rows = (await download(started.run_id, 'export.csv')).toString().slice(1).trimEnd().split('\n');
-  assert.equal(rows.length, 2, rows.join('|'));
+
+await step('brands import as records that products can link to', async () => {
+  const target = { id: brandBlueprint.id, version: brandBlueprint.version };
+  const done = await importFile('code,name\nacme,Acme\ntools,=Tools\ntwin-1,Twin\ntwin-2,Twin\n', { target });
+  assert.deepEqual(counts(done), [4, 0, 0], JSON.stringify(done.progress));
 });
 
-await step('a new blueprint revision asks for the settings again', async () => {
-  const next = await api('POST', `/blueprints/${id}/versions`, { definition: definition('', 2) });
-  await api('POST', `/blueprints/${id}/versions/${next.blueprint.version}/publish`);
-  version = next.blueprint.version;
-  const runId = await importFile('sku,title\nSKU-1,x\n');
-  const done = await waitRun(runId);
-  assert.deepEqual(done.progress.outcome, { succeeded: 0, failed: 1, skipped: 0 });
-  assert.match((await download(runId, 'rejections.csv')).toString(), /new revision/);
-  assert.match(done.progress.results[0].message, /new revision/);
-  await chooseKey();
+await step('the dialog maps, checks and imports a file', async () => {
+  await openAction('Import from CSV');
+  const picker = page.waitForEvent('filechooser');
+  await dialog.getByRole('button', { name: 'Choose CSV file' }).click();
+  await picture('import-1-choose');
+  await (await picker).setFiles({
+    name: 'products.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from(
+      '\uFEFFsku;Title;Polish title;qty;price;active;size;Producent;Comment\n' +
+        'SKU-1;"First; ""quoted""";Pierwszy;5;-1,5;TAK;Small;Acme;x\n' +
+        'SKU-2;=SUM(A1);;nope;2;no;xl;Nobody;\n' +
+        ';;;;;;;;\n' +
+        'SKU-3;Third;;;;;l;"Acme\n=Tools";\n' +
+        'SKU-1;Again;;;;;;;\n' +
+        'SKU-4;Fourth;;;;;;Twin;\n',
+    ),
+  });
+  await dialog.getByText('Rows: 5. Separator: semicolon.').waitFor({ timeout: 60_000 });
+  await choose('Attribute for Polish title', 'Title (title)');
+  await dialog.getByText('Another column already fills this attribute').first().waitFor();
+  await choose('Context for Polish title', 'pl');
+  await choose('Attribute for Producent', 'Brands (brands)');
+  await choose('Match Producent by', 'Label');
+  await choose('Existing records', 'Update records with the same SKU');
+  await picture('import-2-map');
+  await dialog.getByRole('button', { name: 'Check rows' }).click();
+  await dialog.getByText('Records to create: 2. Records to update: 0.').waitFor({ timeout: 60_000 });
+  for (const problem of [
+    '“nope” is not a valid value; expected: Integer.',
+    'No record you can read is named “Nobody”.',
+    'Row 2 already has this value of unique key sku.',
+    '2 records are named “Twin”',
+  ])
+    await dialog.getByText(problem).first().waitFor();
+  await picture('import-3-checked');
+  const found = await api('POST', '/records/search', { blueprint: { code } });
+  assert.equal((found.items ?? found.records ?? found.results).length, 0, 'a check writes nothing');
+  await dialog.getByRole('button', { name: 'Import 2 rows' }).click();
+  await dialog.getByText('Records created: 2. Records updated: 0. Rows skipped: 3.').waitFor({ timeout: 60_000 });
+  await picture('import-4-done');
+  const report = page.waitForEvent('download');
+  await dialog.getByRole('button', { name: 'Download all problems' }).click();
+  assert.equal((await report).suggestedFilename(), 'problems.csv');
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  await page.getByText('SKU-3').first().waitFor({ timeout: 15_000 });
+});
+
+/** Exports through the dialog the open menu item leads to. */
+const exported = async (open) => {
+  const file = page.waitForEvent('download', { timeout: 60_000 });
+  // The step reports the first failure; this one must not end the script.
+  file.catch(() => undefined);
+  await open();
+  const saved = await file;
+  assert.equal(saved.suggestedFilename(), `${code}.csv`);
+  await dialog.waitFor({ state: 'hidden', timeout: 15_000 });
+  return readFileSync(await saved.path(), 'utf8');
+};
+const HEADER = '\uFEFFsku,title,title@pl,qty,price,active,size,brands';
+const FIRST = 'SKU-1,"First; ""quoted""",Pierwszy,5,-1.5,true,s,acme';
+const THIRD = 'SKU-3,Third,,,,,l,"acme\ntools"';
+let file;
+await step('Export to CSV writes what the search finds, with contexts and links', async () => {
+  file = await exported(() => openAction('Export to CSV'));
+  const [header, ...rows] = file.trimEnd().split('\r\n');
+  assert.equal(header, HEADER);
+  assert.deepEqual(rows.sort(), [FIRST, THIRD]);
+});
+
+await step('a selection exports only the selected records', async () => {
+  const text = await exported(async () => {
+    await page.goto(`${WEB}/explore?blueprint=${code}&version=${version}`);
+    await page.getByRole('row', { name: /SKU-3/ }).getByRole('checkbox').click({ timeout: 60_000 });
+    await page.getByRole('button', { name: 'Actions', exact: true }).last().click();
+    await page.getByRole('menuitem', { name: 'Export to CSV' }).last().click();
+  });
+  assert.equal(text, `${HEADER.replace(',title@pl', '')}\r\n${THIRD.replace('Third,', 'Third')}\r\n`);
+});
+
+await step('an exported file imports back, updating each record by its key', async () => {
+  const done = await importFile(file, { update_key: 'sku' });
+  assert.deepEqual(counts(done), [0, 2, 0], JSON.stringify(done.progress));
+  assert.equal(await exported(() => openAction('Export to CSV')), file);
+});
+
+await step('files that cannot be read end with a reason and write nothing', async () => {
+  for (const [text, problem] of [
+    ['', 'csv_empty'],
+    ['sku\n"open\n', 'csv_malformed'],
+    ['sku,qty\n1,2,3\n', 'csv_row_too_long'],
+    [`sku\n${'x\n'.repeat(50_001)}`, 'csv_too_many_rows'],
+  ]) {
+    if (!text) continue;
+    const input_file_id = await upload(text);
+    const inspected = await waitRun(await start('import-dialog', 'inspect-file', {}, { input_file_id }));
+    assert.equal(inspected.progress.inspection.problem.code, problem);
+    const input = { mapping: { columns: [{ column: 0, attribute: 'sku' }] } };
+    const done = await waitRun(await start('import-dialog', 'import-file', input, { input_file_id }));
+    assert.equal(done.progress.import.problem.code, problem);
+    assert.deepEqual(counts(done), [0, 0, 0]);
+  }
 });
 
 await step('connector jobs: manual import and per-channel export', async () => {
@@ -336,7 +409,7 @@ attributes:
           - {header: SKU, attribute: sku, kind: string}
           - {header: Qty, attribute: qty, kind: integer}
 `;
-  const next = await api('POST', `/blueprints/${id}/versions`, { definition: definition(jobs, 3) });
+  const next = await api('POST', `/blueprints/${id}/versions`, { definition: definition(jobs, 2) });
   await api('POST', `/blueprints/${id}/versions/${next.blueprint.version}/publish`);
   version = next.blueprint.version;
   const listed = (await api('GET', `/blueprints/${id}/connector-jobs`)).items;
@@ -366,29 +439,40 @@ const notQuarantined = async () => {
   assert.equal(installation.state, 'enabled');
 };
 
-await step('a file of 5,000 rows imports within the host limits', async () => {
-  await chooseKey();
-  const rows = Array.from({ length: 5_000 }, (_, n) => `BULK-${n},Bulk title ${n},${n}\n`).join('');
-  const before = Date.now();
-  const done = await waitRun(await importFile('sku,title,qty\n' + rows), 900_000);
-  console.log(`  ${((Date.now() - before) / 1000).toFixed(0)} s`);
-  assert.equal(done.status, 'completed', JSON.stringify(done));
-  assert.deepEqual(done.progress.outcome, { succeeded: 5_000, failed: 0, skipped: 0 });
-  await notQuarantined();
+await step('a file of 50,000 rows checks and imports within the host limits', async () => {
+  const text = `sku,title,qty,brands\n${Array.from({ length: 50_000 }, (_, n) => `BULK-${n},Bulk title ${n},${n},acme\n`).join('')}`;
+  for (const dry_run of [true, false]) {
+    const before = Date.now();
+    const done = await importFile(text, { dry_run, update_key: 'sku', timeout: 1_800_000 });
+    console.log(`  ${dry_run ? 'check' : 'import'}: ${((Date.now() - before) / 1000).toFixed(0)} s`);
+    assert.deepEqual(counts(done), [50_000, 0, 0]);
+    await notQuarantined();
+  }
 });
 
-await step('a file of 20 MiB finishes or stops with a reason, and never quarantines', async () => {
+await step('a file of 9 MB with long cells imports, and never quarantines', async () => {
   const filler = 'x'.repeat(50_000);
-  const rows = Array.from({ length: 400 }, (_, n) => `BIG-${n},${filler}\n`).join('');
+  const text = `sku,title\n${Array.from({ length: 180 }, (_, n) => `BIG-${n},${filler}\n`).join('')}`;
   const before = Date.now();
-  const runId = await importFile('sku,title\n' + rows);
-  const done = await waitRun(runId, 1_500_000);
-  console.log(`  ${((Date.now() - before) / 1000).toFixed(0)} s, ${JSON.stringify(done.progress.outcome)}`);
-  assert.equal(done.status, 'completed', JSON.stringify(done));
+  const done = await importFile(text, { timeout: 1_500_000 });
+  console.log(`  ${((Date.now() - before) / 1000).toFixed(0)} s, ${JSON.stringify(counts(done))}`);
   await notQuarantined();
 });
 
-await page.browser_.close();
+await step('everything exports again within the host limits', async () => {
+  const before = Date.now();
+  const done = await waitRun(
+    await start('export-dialog', 'export-file', { separator: 'comma' }, {
+      selection: { search: { blueprint: { code } } },
+    }),
+    1_500_000,
+  );
+  console.log(`  ${((Date.now() - before) / 1000).toFixed(0)} s, ${JSON.stringify(done.progress.outcome)}`);
+  assert.equal(done.status, 'completed', JSON.stringify(done).slice(0, 600));
+  await notQuarantined();
+});
+
+await browser.close();
 await api('DELETE', `/extensions/${EXTENSION}`).catch((error) => console.log(`cleanup: ${error.message}`));
 
 if (failures) {

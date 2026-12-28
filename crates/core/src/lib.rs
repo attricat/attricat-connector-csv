@@ -4,6 +4,12 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 
+pub mod cells;
+pub mod issues;
+pub mod plan;
+pub mod shape;
+pub mod text;
+
 /// The largest logical CSV record, and the size of one host read.
 pub const MAX_RECORD_BYTES: usize = 65536;
 const MAX_COLUMNS: usize = 128;
@@ -61,20 +67,6 @@ impl Kind {
             Kind::Time => "time",
             Kind::Json => "json",
         }
-    }
-    fn from_value_type(value_type: &str) -> Option<Self> {
-        [
-            Kind::String,
-            Kind::Integer,
-            Kind::Number,
-            Kind::Boolean,
-            Kind::Date,
-            Kind::Datetime,
-            Kind::Time,
-            Kind::Json,
-        ]
-        .into_iter()
-        .find(|kind| kind.as_str() == value_type)
     }
 }
 
@@ -234,54 +226,6 @@ pub fn check_schema(columns: &[Column], schema: &[SchemaAttribute]) -> Result<()
         }
     }
     Ok(())
-}
-
-/// Maps a file's headers to attributes by code, ignoring case and surrounding
-/// spaces. A column that fits no attribute is an error rather than dropped data.
-pub fn columns_from_headers(
-    headers: &[String],
-    schema: &[SchemaAttribute],
-) -> Result<Vec<Column>, Error> {
-    let mut columns = Vec::with_capacity(headers.len());
-    let mut unknown = Vec::new();
-    let mut unsupported = Vec::new();
-    for header in headers {
-        let name = header.trim();
-        let found = schema
-            .iter()
-            .find(|a| a.id == name)
-            .or_else(|| schema.iter().find(|a| a.id.eq_ignore_ascii_case(name)));
-        match found {
-            None => unknown.push(name),
-            Some(attribute) => match Kind::from_value_type(&attribute.kind) {
-                None => unsupported.push(name),
-                Some(kind) => columns.push(Column {
-                    header: header.clone(),
-                    attribute: attribute.id.clone(),
-                    kind,
-                    default: None,
-                }),
-            },
-        }
-    }
-    if !unknown.is_empty() {
-        return Err(Error::Header(format!(
-            "These columns match no attribute of this blueprint: {}. Name each column after an attribute code, or remove it.",
-            name_list(&unknown)
-        )));
-    }
-    if !unsupported.is_empty() {
-        return Err(Error::Header(format!(
-            "CSV import cannot write relationship or file attributes. Remove these columns: {}.",
-            name_list(&unsupported)
-        )));
-    }
-    validate_columns(&columns).map_err(|_| {
-        Error::Header(format!(
-            "A file needs 1 to {MAX_COLUMNS} columns, each for a different attribute."
-        ))
-    })?;
-    Ok(columns)
 }
 
 fn name_list(names: &[&str]) -> String {
@@ -708,12 +652,6 @@ pub fn cell(value: &Value) -> String {
     }
 }
 
-/// A selection member's value as a cell. Selection pages wrap each value with
-/// the context it resolved from.
-pub fn selection_cell(value: &Value) -> String {
-    cell(value.get("value").unwrap_or(value))
-}
-
 pub fn export_row(profile: &ExportProfile, values: &HashMap<String, Value>) -> Vec<String> {
     profile
         .columns
@@ -1083,24 +1021,6 @@ mod tests {
         assert!(parse("{", Kind::Json).is_err());
     }
     #[test]
-    fn headers_map_to_attribute_codes() {
-        let schema: Vec<SchemaAttribute> = serde_json::from_value(json!([
-            {"id":"sku","kind":"string"},{"id":"qty","kind":"integer"},
-            {"id":"image","kind":"file"},{"id":"Sku2","kind":"string"}
-        ]))
-        .unwrap();
-        let columns = columns_from_headers(&["SKU ".into(), "qty".into()], &schema).unwrap();
-        assert_eq!(columns[0].attribute, "sku");
-        assert_eq!(columns[0].header, "SKU ");
-        assert_eq!(columns[1].kind, Kind::Integer);
-        let error = columns_from_headers(&["sku".into(), "nope".into()], &schema).unwrap_err();
-        assert!(error.to_string().contains("nope"), "{error}");
-        let error = columns_from_headers(&["image".into()], &schema).unwrap_err();
-        assert!(error.to_string().contains("image"), "{error}");
-        // Two columns for one attribute cannot both be written.
-        assert!(columns_from_headers(&["sku".into(), "SKU".into()], &schema).is_err());
-    }
-    #[test]
     fn formula_and_quotes() {
         let output =
             encode_rows::<&str>(None, false, &[vec![safe_cell(" =1+1"), "a,\"b\n".into()]])
@@ -1120,12 +1040,6 @@ mod tests {
                 Ok(json!(text))
             );
         }
-    }
-    #[test]
-    fn selection_values_are_unwrapped() {
-        let wrapped = json!({"source_context": {"code": "default"}, "value": -3.5});
-        assert_eq!(selection_cell(&wrapped), "-3.5");
-        assert_eq!(selection_cell(&json!("plain")), "plain");
     }
     #[test]
     fn exports_keep_lf_and_lead_with_header_and_bom() {

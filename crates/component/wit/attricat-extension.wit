@@ -12,10 +12,10 @@
 // links every import for every invocation and only calls the export that the
 // invocation needs. Imports that are meaningless for an invocation return an
 // error instead of being absent: run-bound interfaces (artifacts, attricat-data,
-// catalog, transfer, selection) fail outside an operation run, and direct
+// catalog, transfer, selection, blueprint-records) fail outside an operation run, and direct
 // catalog reads/writes through `api` fail inside one, because operation runs
 // access catalog data only through their run-scoped interfaces.
-package attricat:host@1.1.0;
+package attricat:host@1.9.0;
 
 interface api {
   record event {
@@ -29,7 +29,8 @@ interface api {
   }
 
   /// Attricat values use JSON because their type is defined by the owning
-  /// blueprint. Every JSON field is bounded by the host to 64 KiB.
+  /// blueprint. The host bounds JSON an extension sends to 64 KiB and JSON it
+  /// answers with to 1 MiB.
   record record-reference { record-id: string }
   record resolved-read { record-id: string, context-id: string }
   variant read-request {
@@ -94,6 +95,10 @@ interface artifacts {
   open-input: func(artifact-id: string) -> result<input-artifact, string>;
   describe-input: func(handle: borrow<input-artifact>) -> result<input-metadata, string>;
   read: func(handle: borrow<input-artifact>, max-bytes: u32) -> result<list<u8>, string>;
+  /// 1.9: up to 4 MiB of the input from `offset`, so a batch can continue
+  /// where the last one stopped without reading what is before it. Empty at
+  /// the end. The position `read` continues from does not move.
+  read-range: func(handle: borrow<input-artifact>, offset: u64, max-bytes: u32) -> result<list<u8>, string>;
 
   create-output: func(media-type: string) -> result<output-artifact, string>;
   write: func(handle: borrow<output-artifact>, bytes: list<u8>) -> result<_, string>;
@@ -102,18 +107,25 @@ interface artifacts {
 
   // Run-bound staging survives invocations and worker restarts. Each batch key
   // is accepted at most once per output name, with identical bytes on replay.
+  // 1.9: one batch may append up to 64 chunks to an output, in order, by adding
+  // `/1` to `/63` to its batch key for the second and later ones.
   append-output: func(name: string, media-type: string, batch-key: string, bytes: list<u8>) -> result<_, string>;
   finalize-output: func(name: string) -> result<string, string>;
+  /// 1.7: makes a completed input artifact of the run, such as a transfer's
+  /// response, the run output `name` without copying its bytes through the
+  /// component, and returns the output's artifact ID. Publishing the same
+  /// input under the same name again returns the same output.
+  publish-input: func(artifact-id: string, name: string) -> result<string, string>;
 }
 
-// JSON payloads are bounded to 64 KiB. Page limits and intent limits are
-// enforced in the repository. Batch keys are scoped to the durable run.
+// Requests are bounded to 64 KiB and results to 1 MiB. Page limits and intent
+// limits are enforced in the repository. Batch keys are scoped to the durable run.
 interface attricat-data {
   read: func(request: string) -> result<string, string>;
   batch: func(request: string) -> result<string, string>;
 }
 
-// Connector-oriented typed selectors. JSON results remain bounded to 64 KiB.
+// Connector-oriented typed selectors. JSON results remain bounded to 1 MiB.
 interface attricat {
   schema: func(blueprint-id: string, blueprint-version: u64, context-id: string) -> result<string, string>;
   page: func(blueprint-id: string, blueprint-version: u64, context-id: string, cursor: string, limit: u32) -> result<string, string>;
@@ -144,6 +156,12 @@ interface transfer {
   /// 1.1: opens a file referenced by a record in the run's scope as a
   /// run-bound input artifact and returns its artifact ID.
   open-record-file: func(request: string) -> result<string, string>;
+  /// 1.7: sends a completed artifact of the run with POST or PUT and stores
+  /// the response body as a run-bound input artifact. Recorded before any
+  /// network I/O under a stable exchange key and never sent again
+  /// automatically; a replay with the same key and request returns the
+  /// recorded result.
+  exchange-v1: func(request: string) -> result<string, string>;
 }
 
 // Run-bound, immutable selection of an interactive operation. Pages contain
@@ -244,6 +262,136 @@ interface deferrable-operations {
   cancel: func(request: operation-request) -> result<_, string>;
 }
 
+/// 1.2: inbound webhooks. The host calls `receive` while the sender waits for
+/// its HTTP response, after it has found the endpoint and bounded the body.
+/// The component checks the request (for example its signature, with a
+/// secret it reads through `secrets.get.v1`), chooses the exact response and
+/// may keep a payload. A kept payload is stored durably before the response
+/// is sent and delivered later to the component's event handlers as a
+/// `webhook.received.v1` event; the handler reads it with
+/// `webhooks.receipt.get.v1`. During `receive` only configuration, secrets,
+/// extension storage reads, the clock and logging are available: no catalog
+/// access, writes, events or network requests. Its failures and traps are
+/// answered with a 500 and never quarantine the installation, since anyone
+/// who knows the endpoint URL can send a request.
+interface webhook-receiver {
+  record webhook-header { name: string, value: string }
+  record webhook-request {
+    /// The manifest webhook ID.
+    webhook: string,
+    /// The operator's endpoint name, so one webhook can serve several
+    /// accounts with secrets of their own.
+    endpoint: string,
+    /// `GET` or `POST`.
+    method: string,
+    /// The query string without its leading `?`, possibly empty.
+    query: string,
+    /// Request headers with lower-case names, except cookies and
+    /// credentials the host strips.
+    headers: list<webhook-header>,
+    /// The raw body, as received, at most the webhook's `max_body_bytes`.
+    body: list<u8>,
+  }
+  /// The HTTP response the sender receives.
+  record webhook-reply { status: u16, headers: list<webhook-header>, body: string }
+  /// A payload to keep and deliver, at most the webhook's `max_body_bytes`.
+  /// With a `dedupe-key`, such as the sender's delivery ID, an endpoint keeps
+  /// only the first payload of each key: a repeat gets this reply but is
+  /// neither stored nor delivered again.
+  record kept-payload { payload: string, dedupe-key: option<string> }
+  record webhook-outcome { reply: webhook-reply, keep: option<kept-payload> }
+  receive: func(request: webhook-request) -> result<webhook-outcome, string>;
+}
+
+/// 1.3: client commands that can refuse with a message for the person who
+/// invoked them. The host shows a rejection's `message` as written, for
+/// example in an error toast, so write it in the request's `locale` when you
+/// can. A rejection never quarantines the installation; a `fault`, a trap,
+/// fuel or memory exhaustion and a timeout are answered with a generic error.
+interface commands {
+  record command-request {
+    handler: string,
+    payload: string,
+    /// The language of the person who invoked the command, such as `pl` or
+    /// `en-GB`; empty when the host does not know it.
+    locale: string,
+  }
+  record command-response { payload: string }
+  /// `code` is a snake_case identifier for programs; `message` is for people.
+  record command-rejection { code: string, message: string }
+  variant command-failure {
+    rejected(command-rejection),
+    fault(string),
+  }
+  handle-command: func(request: command-request) -> result<command-response, command-failure>;
+}
+
+/// 1.4: how the person an invocation serves reads Attricat, so text a
+/// component writes for them, such as a command's answer or rejection, can
+/// match the app. The values only affect presentation: keep numbers and
+/// instants sent to the host plain.
+interface viewer {
+  record viewer-locale {
+    /// The interface language, such as `pl` or `en-GB`; empty when the host
+    /// does not know it.
+    language: string,
+    /// The BCP 47 locale whose conventions format numbers, such as `pl-PL`;
+    /// empty when the host does not know it.
+    format-locale: string,
+    /// The IANA time zone instants are shown in, such as `Europe/Warsaw`;
+    /// empty when the host does not know it.
+    time-zone: string,
+  }
+  /// The locale of the person who invoked the current client command;
+  /// `none` in an invocation no person waits on: an event, an operation
+  /// batch or a webhook.
+  locale: func() -> option<viewer-locale>;
+}
+
+/// 1.8: the deployment a component runs in. Available in every invocation,
+/// without a capability.
+interface deployment {
+  /// The origin people open the web app at, such as
+  /// `https://attricat.example.com`, without a trailing slash; `none` when
+  /// the deployment has not set it. A record's page is
+  /// `<web-url>/records/<record-id>`.
+  web-url: func() -> option<string>;
+}
+
+/// 1.9: the records of a run's own blueprint, for imports that match, link and
+/// write many records at once and exports that read a whole search. Every call
+/// acts as the person who started the run, with their current access.
+/// `resolve` and `write` work in a blueprint run, `page` in a search run.
+/// Requests are bounded to 64 KiB of JSON, `write` to 1 MiB, and results to
+/// 1 MiB.
+interface blueprint-records {
+  /// What an import may fill: the revision's writable attributes with their
+  /// names in every workspace language, choices and link targets, the
+  /// workspace's contexts, and the unique keys records can be matched by. In
+  /// a search run also `record_count` and `used_contexts`, the contexts other
+  /// than the default that hold values of the run's records, by attribute.
+  describe: func() -> result<string, string>;
+  /// Finds the records that texts name in a relationship attribute, by label
+  /// or by the target blueprint's unique key:
+  /// `{"attribute_code", "match": "label"|"key", "texts": [..]}`. Answers
+  /// `{"matches": [{"text", "record_ids"}]}` in request order, leaving out
+  /// records the person cannot read.
+  resolve: func(request: string) -> result<string, string>;
+  /// The records of a search run in the search's order, with each context's
+  /// own values and links named the way `resolve` finds them:
+  /// `{"cursor": "", "limit": 1-200}`. Answers `{"records": [{"record_id",
+  /// "values", "links"}], "skipped", "next_cursor"}`; `skipped` counts the
+  /// page's records that were deleted, can no longer be read or are too large.
+  page: func(request: string) -> result<string, string>;
+  /// Creates or updates 1-50 records in one transaction:
+  /// `{"batch_key", "dry_run", "update_key"?, "rows": [{"key", "values",
+  /// "links"}]}`. With `update_key`, a row whose unique key matches a record
+  /// updates it. A row that fails is undone and reported alone; the others
+  /// still apply. A row already applied under the same batch and row key is
+  /// reported as before and not written again.
+  write: func(request: string) -> result<string, string>;
+}
+
 /// Every host import. Worlds below differ only in exports.
 world imports {
   import api;
@@ -253,6 +401,9 @@ world imports {
   import transfer;
   import selection;
   import clock;
+  import viewer;
+  import deployment;
+  import blueprint-records;
 }
 
 /// Event handlers and client commands.
@@ -282,4 +433,25 @@ world outcome-extension {
   export event-handler;
   export command-handler;
   export deferrable-operations;
+}
+
+/// 1.2: everything `outcome-extension` exports, plus inbound webhooks.
+/// Components that need only some of them return a fault from the others.
+world webhook-extension {
+  include imports;
+  export event-handler;
+  export command-handler;
+  export deferrable-operations;
+  export webhook-receiver;
+}
+
+/// 1.3: everything `webhook-extension` exports, with client commands through
+/// `commands` instead of `command-handler`. Components that need only some of
+/// them return a fault from the others.
+world command-extension {
+  include imports;
+  export event-handler;
+  export commands;
+  export deferrable-operations;
+  export webhook-receiver;
 }

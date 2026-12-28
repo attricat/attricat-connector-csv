@@ -30,15 +30,15 @@ build-server:
   cargo build --release --target wasm32-unknown-unknown -p attricat-csv-component
   mkdir -p dist
   wasm-tools component new target/wasm32-unknown-unknown/release/attricat_csv_component.wasm -o dist/server.wasm
-  # The component must use only the attricat:host@1.1.0 ABI.
-  wasm-tools component wit dist/server.wasm | grep -q 'export attricat:host/deferrable-operations@1.1.0'
-  if wasm-tools component wit dist/server.wasm | grep -E '^\s*(import|export) ' | grep -v 'attricat:host/.*@1\.1\.0'; then
-    echo "server.wasm uses something other than attricat:host@1.1.0" >&2; exit 1
+  # The component must use only the attricat:host@1.9.0 ABI.
+  wasm-tools component wit dist/server.wasm | grep -q 'export attricat:host/deferrable-operations@1.9.0'
+  if wasm-tools component wit dist/server.wasm | grep -E '^\s*(import|export) ' | grep -v 'attricat:host/.*@1\.9\.0'; then
+    echo "server.wasm uses something other than attricat:host@1.9.0" >&2; exit 1
   fi
 
 # The WIT must stay a verbatim copy of the SDK's released snapshot.
 check-wit sdk="../../attricat-extension-sdk":
-  diff {{sdk}}/wit/attricat-host-1.1.0.wit crates/component/wit/attricat-extension.wit
+  diff {{sdk}}/wit/attricat-host-1.9.0.wit crates/component/wit/attricat-extension.wit
 
 build: build-server
   pnpm build

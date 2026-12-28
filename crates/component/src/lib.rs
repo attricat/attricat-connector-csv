@@ -8,7 +8,14 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 
 mod export;
+mod file_export;
+mod file_import;
 mod import;
+
+/// The most one output chunk holds, and all chunks of one batch together.
+const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_OUTPUT_CHUNKS: usize = 64;
+const MAX_BATCH_OUTPUT_BYTES: usize = MAX_OUTPUT_CHUNKS * OUTPUT_CHUNK_BYTES;
 
 struct Component;
 export!(Component);
@@ -17,9 +24,11 @@ attricat_extension::host!(attricat::host::api);
 
 /// Operation handlers declared in `manifest.json`.
 const IMPORT: &str = "import";
-const IMPORT_FILE: &str = "import-file";
 const EXPORT: &str = "export";
-const EXPORT_SELECTION: &str = "export-selection";
+/// What the Explorer's dialogs start.
+const INSPECT_FILE: &str = "inspect-file";
+const IMPORT_FILE: &str = "import-file";
+const EXPORT_FILE: &str = "export-file";
 
 /// Run errors keep only structured JSON, so messages travel as a JSON object.
 fn diagnostic(message: &str) -> String {
@@ -40,6 +49,53 @@ fn retry(message: &str) -> Failure {
         message: diagnostic(message),
         after_ms: None,
     })
+}
+fn now_ms() -> u64 {
+    let now = attricat::host::clock::now();
+    now.seconds * 1000 + u64::from(now.nanoseconds) / 1_000_000
+}
+/// How the host refuses to append other bytes than a batch's first attempt did.
+const CHANGED_OUTPUT: &str = "reused with different content";
+
+/// What to do when a batch runs again after a crash and finds that its first
+/// attempt had already appended something else.
+#[derive(Clone, Copy, PartialEq)]
+enum Changed {
+    /// Append after it: lines may repeat, but none is lost.
+    Add,
+    /// End the run: the file would not be right.
+    Reject,
+}
+
+/// Appends a batch's bytes to an output, at most [`MAX_BATCH_OUTPUT_BYTES`].
+fn append_output(
+    request: &OperationRequest,
+    name: &str,
+    bytes: &[u8],
+    changed: Changed,
+) -> Result<(), Failure> {
+    let mut index = 0;
+    for chunk in bytes.chunks(OUTPUT_CHUNK_BYTES) {
+        loop {
+            let key = match index {
+                0 => request.batch_key.clone(),
+                index => format!("{}/{index}", request.batch_key),
+            };
+            index += 1;
+            match attricat::host::artifacts::append_output(name, "text/csv", &key, chunk) {
+                Ok(()) => break,
+                Err(error) if !error.contains(CHANGED_OUTPUT) => return Err(retry(&error)),
+                Err(_) if changed == Changed::Add && index < MAX_OUTPUT_CHUNKS => {}
+                Err(_) => {
+                    return Err(rejected(
+                        "output_changed",
+                        "Records changed while the file was being written. Export them again.",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 fn parse<T: DeserializeOwned>(raw: &str, what: &str) -> Result<T, Failure> {
     serde_json::from_str(raw).map_err(|_| rejected("invalid_response", what))
@@ -78,7 +134,9 @@ fn validate(request: &OperationRequest) -> Result<(), String> {
     match request.operation_id.as_str() {
         IMPORT => import::validate(request).map_err(failed),
         EXPORT => export::validate(request).map_err(failed),
-        IMPORT_FILE | EXPORT_SELECTION => Ok(()),
+        IMPORT_FILE => file_import::validate(request).map_err(failed),
+        EXPORT_FILE => file_export::validate(request).map_err(failed),
+        INSPECT_FILE => Ok(()),
         _ => Err(diagnostic("unknown operation")),
     }
 }
@@ -94,9 +152,10 @@ impl Guest for Component {
     fn process_batch(request: OperationRequest) -> Result<BatchOutcome, Failure> {
         match request.operation_id.as_str() {
             IMPORT => import::profile_batch(&request),
-            IMPORT_FILE => import::file_batch(&request),
             EXPORT => export::profile_batch(&request),
-            EXPORT_SELECTION => export::selection_batch(&request),
+            INSPECT_FILE => file_import::inspect(&request),
+            IMPORT_FILE => file_import::batch(&request),
+            EXPORT_FILE => file_export::batch(&request),
             _ => Err(rejected("unknown_operation", "unknown operation")),
         }
     }
@@ -105,8 +164,11 @@ impl Guest for Component {
     }
     fn finish(request: OperationRequest) -> Result<(), String> {
         match request.operation_id.as_str() {
-            IMPORT | IMPORT_FILE => import::finish(&request),
-            EXPORT | EXPORT_SELECTION => export::finish(&request),
+            IMPORT => import::finish(&request),
+            EXPORT => export::finish(&request),
+            INSPECT_FILE => Ok(()),
+            IMPORT_FILE => file_import::finish(&request),
+            EXPORT_FILE => file_export::finish(&request),
             _ => Err(diagnostic("unknown operation")),
         }
         .map_err(|error| diagnostic(&error))

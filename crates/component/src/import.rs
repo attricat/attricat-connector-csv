@@ -1,16 +1,13 @@
-//! Imports: a profile-driven connector job, or a file a person chose in the Explorer.
+//! Profile-driven imports, for blueprint connector jobs.
 use crate::attricat::host::outcomes::{Failure, Retry};
-use crate::attricat::host::{artifacts, attricat, attricat_data, clock, selection};
+use crate::attricat::host::{artifacts, attricat};
 use crate::exports::attricat::host::deferrable_operations::{BatchOutcome, OperationRequest};
 use crate::{
-    Failed, checkpoint, diagnostic, note_failure, parse, progress, rejected, retry, schema, state,
-    storage,
+    Failed, checkpoint, diagnostic, note_failure, now_ms, progress, rejected, retry, schema, state,
 };
 use attricat_csv_core::{
-    CsvReader, EmptyPolicy, Error, ImportProfile, MappedRow, Mapping, Plan, Position,
-    UnknownHeaders, check_schema, columns_from_headers, report_rows,
+    CsvReader, Error, ImportProfile, MappedRow, Mapping, Plan, Position, check_schema, report_rows,
 };
-use attricat_extension::{Batch, Intent, IntentOutcome, IntentStatus, Scalar};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -64,11 +61,6 @@ impl State {
             &self.failures,
         )
     }
-}
-
-fn now_ms() -> u64 {
-    let now = clock::now();
-    now.seconds * 1000 + u64::from(now.nanoseconds) / 1_000_000
 }
 
 /// The run's input. A long way into a large file, reaching the position takes
@@ -186,62 +178,6 @@ impl Writer for ProfileWriter<'_> {
             }
             Err(error) => Err(retry(&error)),
         }
-    }
-}
-
-/// Rows of an Explorer import, with per-row outcomes from `attricat-data.batch`.
-struct FileWriter<'a> {
-    request: &'a OperationRequest,
-    blueprint_id: &'a str,
-    blueprint_version: u64,
-    context_id: &'a str,
-    lookup_attribute_id: Option<&'a str>,
-}
-impl FileWriter<'_> {
-    fn intent(&self, row: &MappedRow) -> Intent {
-        let values: Vec<Scalar> = row
-            .values
-            .iter()
-            .map(|(code, value)| Scalar::new(code, self.context_id, value.clone()))
-            .collect();
-        let intent_key = format!("row-{}", row.row);
-        match (self.lookup_attribute_id, &row.key) {
-            (Some(attribute), Some(key)) => Intent::upsert(
-                &intent_key,
-                self.blueprint_id,
-                self.blueprint_version,
-                attribute,
-                key,
-                &values,
-            ),
-            _ => Intent::create(
-                &intent_key,
-                self.blueprint_id,
-                self.blueprint_version,
-                &values,
-            ),
-        }
-    }
-}
-impl Writer for FileWriter<'_> {
-    fn write(&self, rows: &[MappedRow], _deadline: u64) -> Result<Vec<(u64, String)>, Failure> {
-        let intents = rows.iter().map(|row| self.intent(row)).collect();
-        let batch = Batch::new(&self.request.batch_key, intents);
-        let raw = attricat_data::batch(&batch.to_request()).map_err(|error| retry(&error))?;
-        let outcomes: Vec<IntentOutcome> = parse(&raw, "invalid host batch outcome")?;
-        Ok(outcomes
-            .into_iter()
-            .filter(|outcome| outcome.status == IntentStatus::Rejected)
-            .map(|outcome| {
-                let row = outcome.intent_key.trim_start_matches("row-");
-                (
-                    row.parse().unwrap_or_default(),
-                    outcome
-                        .error
-                        .unwrap_or_else(|| "Attricat rejected this row".into()),
-                )
-            })
-            .collect())
     }
 }
 
@@ -364,110 +300,6 @@ pub fn profile_batch(request: &OperationRequest) -> Result<BatchOutcome, Failure
     };
     let writer: Option<&dyn Writer> = (!input.dry_run).then_some(&writer);
     run_batch(request, s, reader, &plan, writer, deadline)
-}
-
-/// The attribute that identifies records of a blueprint, chosen in the import
-/// settings dialog. Attribute IDs differ per blueprint revision.
-#[derive(Deserialize)]
-struct ImportKey {
-    attribute_code: String,
-    attribute_ids: std::collections::HashMap<String, String>,
-}
-
-fn import_key(blueprint_id: &str) -> Result<Option<ImportKey>, Failure> {
-    let entry = storage()
-        .get::<Value>(&format!("import-key:{blueprint_id}"))
-        .map_err(|error| retry(&error))?;
-    // Settings that can't be read end the run, rather than retrying it.
-    entry
-        .map(|entry| serde_json::from_value(entry.value))
-        .transpose()
-        .map_err(|_| rejected("invalid_response", "invalid import settings"))
-}
-
-/// A person sees only that a failed run failed, and can't download anything from
-/// it. So a reason to stop importing a file completes the run with a report.
-pub fn file_batch(request: &OperationRequest) -> Result<BatchOutcome, Failure> {
-    match read_file_batch(request) {
-        Err(Failure::Rejected(rejection)) => {
-            let mut s: State = state(request)?;
-            let reason: Value = parse(&rejection.message, "invalid failure")?;
-            let reason = reason["error"].as_str().unwrap_or(&rejection.code);
-            let data = report_rows(s.rejected == 0, &[(s.position.row.max(1), reason.into())])
-                .map_err(|error| retry(&error.to_string()))?;
-            artifacts::append_output(REPORT, "text/csv", &request.batch_key, &data)
-                .map_err(|error| retry(&error))?;
-            // The reason is about the whole file, so it isn't given a row.
-            s.rejected += 1;
-            note_failure(&mut s.failures, None, reason);
-            Ok(BatchOutcome {
-                checkpoint: checkpoint(&s)?,
-                progress: s.progress(),
-                done: true,
-                resume_after_ms: None,
-            })
-        }
-        outcome => outcome,
-    }
-}
-
-fn read_file_batch(request: &OperationRequest) -> Result<BatchOutcome, Failure> {
-    #[derive(Deserialize)]
-    struct Described {
-        blueprint_id: String,
-        blueprint_version: u64,
-        context_id: Option<String>,
-        default_context_id: String,
-    }
-    let deadline = now_ms() + WRITE_BUDGET_MS;
-    let raw = selection::describe().map_err(|error| retry(&error))?;
-    let run: Described = parse(&raw, "invalid host selection")?;
-    let context_id = run.context_id.as_deref().unwrap_or(&run.default_context_id);
-    let s: State = state(request)?;
-    let reader = CsvReader::open(Source::open()?, s.position).map_err(read_failure)?;
-    let attributes = schema(&run.blueprint_id, run.blueprint_version, context_id)?;
-    let columns = columns_from_headers(reader.headers(), &attributes)
-        .map_err(|error| rejected("invalid_csv", &error.to_string()))?;
-    // A chosen key that can't be used fails the run: creating instead would
-    // duplicate the records the person meant to update.
-    let key = import_key(&run.blueprint_id)?;
-    let lookup_attribute_id = match &key {
-        None => None,
-        Some(key) => {
-            if !columns.iter().any(|c| c.attribute == key.attribute_code) {
-                return Err(rejected(
-                    "invalid_csv",
-                    &format!(
-                        "This blueprint's import settings match records by {0}, so the file needs a {0} column.",
-                        key.attribute_code
-                    ),
-                ));
-            }
-            let id = key.attribute_ids.get(&run.blueprint_version.to_string());
-            Some(id.ok_or_else(|| {
-                rejected(
-                    "import_settings_outdated",
-                    "This blueprint has a new revision. Open CSV import settings and save them again.",
-                )
-            })?)
-        }
-    };
-    let mapping = Mapping {
-        columns,
-        business_key: key.as_ref().map(|key| key.attribute_code.clone()),
-        unknown_headers: UnknownHeaders::Reject,
-        empty: EmptyPolicy::Skip,
-    };
-    let plan = Plan::new(mapping, reader.headers())
-        .map_err(|error| rejected("invalid_csv", &error.to_string()))?;
-    let writer = FileWriter {
-        request,
-        blueprint_id: &run.blueprint_id,
-        blueprint_version: run.blueprint_version,
-        context_id,
-        lookup_attribute_id: lookup_attribute_id.map(String::as_str),
-    };
-    run_batch(request, s, reader, &plan, Some(&writer), deadline)
 }
 
 pub fn finish(request: &OperationRequest) -> Result<(), String> {
